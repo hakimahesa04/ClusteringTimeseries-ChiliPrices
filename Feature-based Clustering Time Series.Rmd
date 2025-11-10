@@ -1,0 +1,1221 @@
+---
+title: "Skripsi Bersih"
+author: "Hakim Zoelva Mahesa - G1401211039"
+date: "2025-02-19"
+output: html_document
+---
+
+# Input Data
+```{r}
+library(readxl)
+library(tidyr)
+library(ggplot2)
+library(dplyr)
+library(tidyverse)
+library(cluster)
+library(factoextra)
+library(dendextend)
+
+skripsi <- read_excel("C:\\Users\\HAKIM\\OneDrive\\Documents\\Skripsi\\Tabel Harga Berdasarkan Komoditas.xlsx")
+```
+
+# Preprocessing Data
+## Menghapus Kolom dan Amatan yang Tidak Perlu
+```{r}
+skripsi_clean <- skripsi %>%
+  # Hapus kolom No
+  select(-No) %>%
+  # Ganti nama kolom Komoditas menjadi Provinsi
+  rename(Provinsi = `Komoditas (Rp)`) %>%
+  # Hapus baris yang bernilai "Semua Provinsi"
+  filter(Provinsi != c("Semua Provinsi")) 
+```
+
+## Mengubah menjadi format wide
+```{r}
+skripsi_wide <- skripsi_clean %>%
+  pivot_longer(-Provinsi, names_to = "Date", values_to = "Price") %>%
+  mutate(
+    Price = as.numeric(gsub(",", "", Price)),
+    Date = as.Date(Date, format = "%d/%m/%Y")
+  ) %>%
+  arrange(Date) %>%
+  pivot_wider(names_from = Provinsi, values_from = Price)
+
+skripsi_wide
+```
+
+## Mengecek NA
+```{r}
+na_counts <- skripsi_wide %>% 
+  select(-Date) %>%                                # Hilangkan kolom Date
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%  # Hitung jumlah NA untuk setiap kolom
+  pivot_longer(
+    cols = everything(),                          # Ubah data menjadi format long
+    names_to = "Provinsi", 
+    values_to = "na_count"
+  )
+
+na_counts
+```
+
+## Imputasi Moving Average
+```{r}
+library(imputeTS)
+skripsi_imputasi <- skripsi_wide %>% 
+  # Terapkan imputasi moving average untuk semua kolom kecuali kolom Date
+  mutate(across(-Date, ~ na_ma(.)))
+```
+
+```{r}
+na_counts <- skripsi_imputasi %>% 
+  select(-Date) %>%                             # Hilangkan kolom Date karena tidak dihitung
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%  # Hitung jumlah NA per kolom (provinsi)
+  pivot_longer(
+    cols = everything(),                        # Ubah data dari format wide ke long
+    names_to = "Provinsi",
+    values_to = "na_count"
+  )
+
+na_counts
+```
+
+# Eksplorasi Data
+```{r}
+library(tidyr)
+library(ggplot2)
+
+# Ubah data wide yang sudah diimputasi ke format long
+impute_long <- skripsi_imputasi %>%
+  pivot_longer(
+    cols = -Date,            # Semua kolom kecuali Date
+    names_to = "Provinsi",   # Nama kolom baru untuk menyimpan nama provinsi
+    values_to = "Price"      # Nama kolom baru untuk menyimpan nilai harga
+  )
+
+# Buat line chart
+ggplot(impute_long, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi (Data Imputasi)",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+## Menghapus Amatan Provinsi Aceh
+```{r}
+skripsi_fix <- skripsi_imputasi %>% 
+  select(-Aceh)
+```
+Amatan Provinsi Aceh dihapus karena terlalu banyak NA
+
+## Plot Kotak Garis Tiap Provinsi Di Indonesia
+```{r}
+library(ggplot2)
+
+# Buat boxplot
+skripsi_fix_long <- skripsi_fix %>%
+  pivot_longer(
+    cols = -Date,            # Semua kolom kecuali Date
+    names_to = "Provinsi",   # Nama kolom baru untuk menyimpan nama provinsi
+    values_to = "Price"      # Nama kolom baru untuk menyimpan nilai harga
+  )
+
+ggplot(skripsi_fix_long, aes(x = reorder(Provinsi, Price, median), y = Price)) +
+  geom_boxplot(fill = "skyblue", color = "darkblue", outlier.color = "red") +
+  labs(
+    title = "Distribusi Harga Cabai Rawit per Provinsi (2020-2024)",
+    x = "Provinsi",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),  # Rotasi nama provinsi
+    plot.title = element_text(hjust = 0.5)
+  ) +
+  scale_y_continuous(labels = scales::comma_format())
+
+```
+
+## Plot Peta Sebaran Harga Cabai
+```{r}
+# Load library tambahan
+library(sf)         # Untuk membaca peta shapefile
+library(ggplot2)
+library(dplyr)
+library(ggspatial)  # Untuk tambahan elemen peta
+
+# Kalau belum ada, install dengan:
+# install.packages(c("sf", "ggspatial"))
+
+# --- STEP 1: Siapkan Data Harga 2024 ---
+# Pastikan Date kolom bertipe Date
+skripsi_2024 <- skripsi_fix %>%
+  filter(format(Date, "%Y") == "2024")
+
+# Ambil rata-rata harga per provinsi sepanjang 2024
+harga_rata2024 <- skripsi_2024 %>%
+  select(-Date) %>%
+  summarise(across(everything(), mean, na.rm = TRUE)) %>%
+  pivot_longer(cols = everything(), names_to = "Provinsi", values_to = "Harga")
+
+# --- STEP 2: Ambil Data Peta Indonesia ---
+# Menggunakan peta bawaan rnaturalearth
+library(rnaturalearth)
+library(rnaturalearthdata)
+
+# Ambil shapefile provinsi Indonesia
+indo_map <- ne_states(country = "Indonesia", returnclass = "sf")
+
+# Lihat nama provinsi di shapefile
+unique(indo_map$name)
+
+# --- STEP 3: Padankan Nama Provinsi ---
+# Sesuaikan nama kalau ada beda, contoh "DKI Jakarta" vs "Jakarta Raya", dll.
+harga_rata2024 <- harga_rata2024 %>%
+  mutate(Provinsi = recode(Provinsi,
+                           "DKI Jakarta" = "Jakarta Raya",
+                           "DI Yogyakarta" = "Yogyakarta",
+                           "Bangka Belitung" = "Kepulauan Bangka Belitung",
+                           "Papua Barat" = "Papua Barat",
+                           "Kalimantan Utara" = "Kalimantan Utara",
+                           "Kepulauan Bangka Belitung" = "Bangka-Belitung"
+                           
+  ))
+
+# Gabungkan data harga ke data peta
+peta_harga <- indo_map %>%
+  left_join(harga_rata2024, by = c("name" = "Provinsi"))
+
+# --- STEP 4: Plot Peta Harga (Tanpa North Arrow) ---
+ggplot(data = peta_harga) +
+  geom_sf(aes(fill = Harga), color = "white") +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey90") +
+  labs(
+    title = "Sebaran Harga Cabai Rawit di Indonesia (Tahun 2024)",
+    fill = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    legend.position = "right"
+  ) +
+  annotation_scale(location = "bl", width_hint = 0.5)   # Hanya scale bar, tidak ada north arrow
+```
+
+```{r}
+# --- STEP 1: Buat Rata-Rata Harga per Tahun ---
+library(dplyr)
+library(tidyr)
+
+# Tambahkan kolom tahun
+skripsi_fix_sebaran <- skripsi_fix %>%
+  mutate(Year = format(Date, "%Y"))
+
+# Ambil data rata-rata harga per provinsi untuk tiap tahun
+harga_rata_tahunan <- skripsi_fix_sebaran %>%
+  filter(Year %in% c("2020", "2021", "2022", "2023", "2024")) %>%
+  group_by(Year) %>%
+  summarise(across(-Date, mean, na.rm = TRUE)) %>%
+  pivot_longer(
+    cols = -Year,
+    names_to = "Provinsi",
+    values_to = "Harga"
+  )
+
+# --- STEP 2: Sesuaikan Nama Provinsi ---
+harga_rata_tahunan <- harga_rata_tahunan %>%
+  mutate(Provinsi = recode(Provinsi,
+                           "DKI Jakarta" = "Jakarta Raya",
+                           "DI Yogyakarta" = "Yogyakarta",
+                           "Kepulauan Bangka Belitung" = "Bangka-Belitung"
+  ))
+
+# --- STEP 3: Gabungkan ke Data Peta ---
+# Duplikat peta untuk semua tahun
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(sf)
+
+indo_map <- ne_states(country = "Indonesia", returnclass = "sf")
+
+# Gabungkan peta dengan harga
+peta_harga_tahunan <- indo_map %>%
+  right_join(harga_rata_tahunan, by = c("name" = "Provinsi"))
+
+# --- STEP 4: Plot dengan Facet Wrap ---
+library(ggplot2)
+library(ggspatial)
+library(viridis)
+
+library(scales)  # untuk fungsi comma_format
+
+ggplot(data = peta_harga_tahunan) +
+  geom_sf(aes(fill = Harga), color = "white") +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey90",
+    labels = comma_format()  # ⬅️ Ini yang bikin angkanya tidak pakai E
+  ) +
+  labs(
+    title = "Sebaran Harga Cabai Rawit di Indonesia (2020-2024)",
+    fill = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    legend.position = "right",
+    strip.text = element_text(size = 12)
+  ) +
+  annotation_scale(location = "bl", width_hint = 0.3) +
+  facet_wrap(~Year)
+```
+
+# Pemodelan Clustering Time Series (Euclidean + Hierarki)
+## 1. Identifikasi Peubah Lag Signifikan dari Masing-masing Provinsi
+```{r}
+skripsi_fixa <- skripsi_fix[,-1]
+
+# Membuat list untuk menyimpan hasil lag signifikan
+lag_signif_list <- list()
+
+# Looping untuk mengecek lag signifikan setiap provinsi
+for (prov in colnames(skripsi_fixa)) {
+  # Hitung ACF tanpa plotting
+  acf_result <- acf(skripsi_fixa[[prov]], plot = FALSE)
+  
+  # Menentukan lag signifikan berdasarkan threshold ±2/sqrt(N)
+  significant_lags <- which(abs(acf_result$acf[-1]) > 2/sqrt(nrow(skripsi_fixa)))
+  
+  # Simpan hasil ke dalam list
+  lag_signif_list[[prov]] <- significant_lags
+}
+
+# Konversi hasil ke dalam dataframe agar lebih mudah dibaca
+lag_signif_df <- tibble::tibble(
+  Provinsi = names(lag_signif_list),
+  Lag_Signifikan = sapply(lag_signif_list, function(lag) paste(lag, collapse = ", "))
+)
+
+# Tampilkan hasil
+print(lag_signif_df)
+
+# Opsional: Menampilkan semua plot ACF dalam satu grid
+for (prov in colnames(skripsi_fixa)) {
+  acf(skripsi_fixa[[prov]], main = paste("ACF -", prov))
+}
+```
+
+```{r}
+# Buat daftar lag signifikan dari semua provinsi
+lag_frequencies <- table(unlist(lag_signif_list))
+
+# Tampilkan lag dengan kemunculan terbanyak
+lag_frequencies <- sort  (lag_frequencies, decreasing = TRUE)
+print(lag_frequencies)
+```
+Diatas merupakan frekuensi lag yang signifikan. Dari hasil eksplorasi ACF, akan digunakan lag 10 sebagai lag global clustering time series feature based.
+
+## 2. Ekstrasi Fitur dari Masing-masing observasi
+```{r}
+# Data awal (tanpa kolom "date")
+skripsi_fix <- skripsi_fix[,-1]
+
+# 1️⃣ Ekstraksi fitur berbasis lag (menggunakan 10 lag)
+compute_acf_features <- function(series, max_lag = 10) {
+  acf_values <- acf(series, plot = FALSE)$acf[2:(max_lag + 1)]
+  return(acf_values)
+}
+
+# Membuat dataframe fitur berbasis lag
+lag_features <- t(apply(skripsi_fix, 2, compute_acf_features)) %>% as.data.frame()
+colnames(lag_features) <- paste0("Lag_", 1:10)
+library(writexl)
+write_xlsx(lag_features, path = "lag_features.xlsx")
+```
+
+
+## 3. Menghitung Matriks Jarak Euclidean
+```{r}
+# 2️⃣ Menghitung matriks jarak menggunakan euclidean)
+euc_distance_matrix <- dist(lag_features, method = "euclidean")
+```
+
+
+## 4. Klasterisasi Hierarki
+```{r}
+# 3️⃣ Clustering Hierarki dengan 5 metode linkage
+linkage_methods <- c("single", "complete", "ward.D", "average", "centroid")
+
+# Menyimpan hasil clustering
+clustering_results <- list()
+for (linkage in linkage_methods) {
+  clustering_results[[linkage]] <- hclust(euc_distance_matrix, method = linkage)
+}
+```
+
+```{r}
+par(mfrow = c(3, 2))
+# Menampilkan dendrogram untuk setiap metode linkage
+for (linkage in linkage_methods) {
+  plot(clustering_results[[linkage]], 
+       main = paste("Dendrogram -", linkage, "Linkage"), 
+       xlab = "", 
+       sub = "", 
+       cex = 0.6)  # Atur ukuran teks agar lebih terbaca
+}
+```
+
+
+## 5. Evaluasi Ukuran Ketidakmiripan
+```{r}
+# 4️⃣ Evaluasi ukuran ketidakmiripan menggunakan korelasi Cophenetic
+cophenetic_results <- sapply(clustering_results, function(hc) cor(euc_distance_matrix, cophenetic(hc)))
+cophenetic_results
+```
+
+## 6. Menentukan jumlah cluster optimal
+```{r}
+fviz_nbclust(lag_features, FUN = hcut, method = "silhouette") # Silhouette Score
+fviz_nbclust(lag_features, FUN = hcut, method = "wss") # Elbow Method
+fviz_nbclust(lag_features, FUN = hcut, method = "gap_stat") # Gap Statistics
+```
+
+## 7. Menampilkan Hasil Klaster Linkage Terbaik
+```{r}
+# 6️⃣ Identifikasi anggota provinsi di setiap cluster optimal
+optimal_k <- 7  # Menggunakan Calinski-Harabasz sebagai referensi
+final_cluster <- cutree(clustering_results[["complete"]], k = optimal_k)
+
+# Menambahkan hasil cluster ke dalam dataframe
+cluster_results_df <- data.frame(Provinsi = colnames(skripsi_fix), Cluster = final_cluster)
+
+# Menampilkan hasil cluster
+print(cluster_results_df)
+
+# Plot dendrogram
+fviz_dend(clustering_results[["complete"]], k = optimal_k, cex = 0.8, rect = TRUE)
+```
+
+```{r}
+library(scales)
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sumatera Utara", "Papua")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 1",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Utara", "Gorontalo", "Papua Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 2",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kalimantan Utara", "Maluku Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 3",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Tenggara", "Nusa Tenggara Timur", "Sumatera Selatan", "Kalimantan Selatan")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 4",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kalimantan Barat", "Bengkulu", "Riau", "Kalimantan Tengah")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 5",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("DI Yogyakarta", "Sulawesi Tengah", "Kepulauan Bangka Belitung", "Sulawesi Selatan", "Banten", "Jawa Timur", "DKI Jakarta", "Bali")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 6",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Maluku", "Sulawesi Barat", "Nusa Tenggara Barat", "Kalimantan Timur", "Jawa Tengah", "Jambi", "Lampung", "Jawa Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 7",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## 8. Melihat jumlah klaster optimal jika k>10
+```{r}
+par(mfrow=c(3,1))
+# Silhouette Score
+fviz_nbclust(lag_features, FUN = hcut, method = "silhouette", k.max = 20)
+# Elbow Method (WSS)
+fviz_nbclust(lag_features, FUN = hcut, method = "wss", k.max = 20)
+```
+
+Hasil analisis menggunakan jumlah gerombol yang lebih besar menunjukkan bahwa average silhouette coefficient cukup baik pada jumlah gerombol 17. Namun, untuk menjaga komputasi dan proses analisis dalam proses peramalan diputuskan untuk menggunakan maksimal 16 gerombol. Pilihan ini menghasilkan hanya memodelkan 16 model daripada pemodelan 31 provinsi secara individu.
+
+```{r}
+# 6️⃣ Identifikasi anggota provinsi di setiap cluster optimal
+optimal_k <- 16  
+final_cluster <- cutree(clustering_results[["complete"]], k = optimal_k)
+
+# Menambahkan hasil cluster ke dalam dataframe
+cluster_results_df <- data.frame(Provinsi = colnames(skripsi_fix), Cluster = final_cluster)
+
+# Menampilkan hasil cluster
+print(cluster_results_df)
+
+# Plot dendrogram
+fviz_dend(clustering_results[["complete"]], k = optimal_k, cex = 0.8, rect = TRUE)
+```
+
+```{r}
+library(sf)
+library(dplyr)
+library(ggplot2)
+
+# Baca shapefile batas provinsi
+indo <- st_read("C:/Users/HAKIM/OneDrive/Documents/Skripsi/BATAS PROVINSI DESEMBER 2019 DUKCAPIL/BATAS_PROVINSI_DESEMBER_2019_DUKCAPIL.shp")
+
+# Buat data penggerombolan
+provinsi_gerombol <- data.frame(
+  provinsi = c("GORONTALO", "PAPUA BARAT",
+               "KALIMANTAN SELATAN", "NUSA TENGGARA TIMUR", "SUMATERA SELATAN",
+               "KALIMANTAN TENGAH", "RIAU",
+               "DAERAH ISTIMEWA YOGYAKARTA", "SULAWESI TENGAH",
+               "BALI", "BANTEN", "DKI JAKARTA", "JAWA TIMUR", "KEPULAUAN BANGKA BELITUNG", "SULAWESI SELATAN",
+               "KALIMANTAN TIMUR", "NUSA TENGGARA BARAT", "SULAWESI BARAT",
+               "JAMBI", "JAWA BARAT", "JAWA TENGAH", "LAMPUNG",
+               "SUMATERA UTARA",
+               "PAPUA",
+               "SULAWESI UTARA",
+               "KALIMANTAN UTARA",
+               "MALUKU UTARA",
+               "SULAWESI TENGGARA",
+               "KALIMANTAN BARAT",
+               "BENGKULU",
+               "MALUKU"),
+  gerombol = c(1,1,2,2,2,3,3,4,4,5,5,5,5,5,5,6,6,6,7,7,7,7,8,9,10,11,12,13,14,15,16)
+)
+
+# Gabungkan data shapefile dengan hasil penggerombolan
+indo <- indo %>%
+  left_join(provinsi_gerombol, by = c("PROVINSI" = "provinsi"))
+
+# Buat 16 warna kontras + NA (putih untuk provinsi yang tidak ada dalam gerombol)
+warna_custom <- c("#e41a1c", "#377eb8", "#4daf4a", "#394ea3", "#ff7f00", "#ffff33",
+                  "#a65628", "#f781bf", "#999999", "#66c2a5", "#ff5722", "#8da0cb",
+                  "#9c00b0", "#a6d854", "#ffd92f", "#e5c494")
+
+# Plot peta dengan warna putih untuk provinsi yang tidak termasuk
+ggplot(indo) +
+  geom_sf(aes(fill = as.factor(gerombol)), color = "white", size = 0.2) +
+  scale_fill_manual(values = warna_custom, name = "Gerombol", na.value = "white") +
+  theme_minimal() +
+  labs(title = "Peta Penggerombolan Provinsi Indonesia",
+       subtitle = "Hasil Clustering 16 Gerombol")
+```
+
+
+```{r}
+library(scales)
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Gorontalo", "Papua Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 1",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Nusa Tenggara Timur", "Sumatera Selatan", "Kalimantan Selatan")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 2",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Riau", "Kalimantan Tengah")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 3",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("DI Yogyakarta", "Sulawesi Tengah")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 4",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kepulauan Bangka Belitung", "Sulawesi Selatan", "Banten", "Jawa Timur", "DKI Jakarta", "Bali")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 5",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Barat", "Nusa Tenggara Barat", "Kalimantan Timur")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 6",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Jawa Tengah", "Jambi", "Lampung", "Jawa Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 7",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sumatera Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 8",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Papua")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 9",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 10",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kalimantan Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 11",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Maluku Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 12",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Tenggara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Plot Deret Waktu Harga Cabai Rawit Provinsi Gerombol 13",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  scale_y_continuous(labels = label_comma()) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kalimantan Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 14",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Bengkulu")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 15",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Maluku")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 16",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sumatera Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 1",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Utara", "Gorontalo", "Papua Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 2",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kalimantan Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 3",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Tenggara", "Sumatera Selatan", "Kalimantan Selatan")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 4",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Bengkulu")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 5",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("DI Yogyakarta", "Sulawesi Tengah", "Kepulauan Bangka Belitung", "Sulawesi Selatan", "Banten", "Jawa Timur", "DKI Jakarta", "Bali")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 6",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Sulawesi Barat", "Nusa Tenggara Barat", "Kalimantan Timur", "Jambi", "Jawa Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 7",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Riau")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 8",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Jawa Tengah")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 9",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kalimantan Barat")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 10",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Kalimantan Tengah")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 11",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Papua")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 12",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Maluku Utara")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 13",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Maluku")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 14",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Nusa Tenggara Timur")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 15",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Lampung")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 16",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+## Filter hanya untuk provinsi yang diinginkan
+selected_provinces <- c("Riau")
+filtered_data <- impute_long %>%
+  filter(Provinsi %in% selected_provinces)
+
+# Buat line chart
+ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provinsi)) +
+  geom_line(size = 1) +
+  labs(
+    title = "Line Chart Harga Provinsi Klaster 17",
+    x = "Tanggal",
+    y = "Harga (Rp)"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
