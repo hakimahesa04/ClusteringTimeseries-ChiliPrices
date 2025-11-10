@@ -336,7 +336,6 @@ compute_acf_features <- function(series, max_lag = 10) {
 lag_features <- t(apply(skripsi_fix, 2, compute_acf_features)) %>% as.data.frame()
 colnames(lag_features) <- paste0("Lag_", 1:10)
 library(writexl)
-write_xlsx(lag_features, path = "lag_features.xlsx")
 ```
 
 
@@ -1218,4 +1217,5 @@ ggplot(filtered_data, aes(x = Date, y = Price, color = Provinsi, group = Provins
   ) +
   theme_minimal() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
 ```
